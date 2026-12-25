@@ -45,6 +45,6 @@ for attempt in {1..60}; do
   if "${target[@]}" true 2>/dev/null; then break; fi
   sleep 3
 done
-"${target[@]}" 'sudo cloud-init status --wait || test $? = 2; sudo docker version --format "{{.Server.Version}}"; uname -sr; systemd-detect-virt'
+"${target[@]}" 'set -e; sudo cloud-init status --wait || test $? = 2; sudo docker version --format "{{.Server.Version}}"; uname -sr; systemd-detect-virt'
 test "$("${target[@]}" cat /proc/sys/kernel/random/boot_id)" != "$(cat /proc/sys/kernel/random/boot_id)"
 echo 'Target kernel boot ID differs from controller.'

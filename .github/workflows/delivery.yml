@@ -42,7 +42,7 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
-      - name: Resolve full dependency tree and scan JARs
+      - name: Resolve full dependency tree and scan CycloneDX SBOM
         if: matrix.check == 'SCA'
         run: |
           mvn -B -ntp dependency:tree org.cyclonedx:cyclonedx-maven-plugin:2.9.1:makeAggregateBom -DincludeTestScope=true | tee reports/dependencies.txt
@@ -178,5 +178,5 @@ jobs:
         if: always()
         run: |
           if test -f "$RUNNER_TEMP/machine.pid"; then
-            sudo kill "$(cat "$RUNNER_TEMP/machine.pid")"
+            sudo kill "$(sudo cat "$RUNNER_TEMP/machine.pid")"
           fi
