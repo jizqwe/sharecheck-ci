@@ -1,0 +1,124 @@
+name: ShareCheck delivery
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: delivery-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  security:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        check: [SAST, SCA, Secrets]
+    name: Security / ${{ matrix.check }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: mkdir reports
+      - name: Semgrep Java
+        if: matrix.check == 'SAST'
+        run: |
+          docker run --rm -v "$PWD:/src:ro" semgrep/semgrep:latest semgrep scan \
+            --config p/java --error --metrics=off src/main 2>&1 | tee reports/sast.txt
+      - uses: actions/setup-java@v4
+        if: matrix.check == 'SCA'
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Resolve full dependency tree and scan JARs
+        if: matrix.check == 'SCA'
+        run: |
+          mvn -B -ntp dependency:tree dependency:copy-dependencies | tee reports/dependencies.txt
+          docker run --rm -v "$PWD:/project:ro" aquasec/trivy:latest fs \
+            --scanners vuln --severity HIGH,CRITICAL --exit-code 1 /project/target/dependency 2>&1 | tee reports/sca.txt
+      - name: Gitleaks history
+        if: matrix.check == 'Secrets'
+        run: |
+          docker run --rm -v "$PWD:/repo:ro" ghcr.io/gitleaks/gitleaks:latest \
+            git --redact --no-banner /repo 2>&1 | tee reports/secrets.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: security-${{ matrix.check }}
+          path: reports/
+
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+      - run: mvn -B -ntp verify
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: junit
+          path: target/surefire-reports/
+
+  image:
+    needs: [security, test]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      reference: ${{ steps.push.outputs.reference }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build once
+        run: |
+          echo "TAG=ghcr.io/jizqwe/sharecheck-ci:sha-$GITHUB_SHA" >> "$GITHUB_ENV"
+          docker build --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" -t candidate .
+      - name: API acceptance
+        run: |
+          docker run -d --name acceptance -p 127.0.0.1:8080:8080 candidate
+          trap 'docker logs acceptance; docker rm -f acceptance' EXIT
+          curl -fsS --retry 12 --retry-connrefused --retry-delay 1 http://127.0.0.1:8080/health
+          python3 tests/e2e.py 2>&1 | tee e2e.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: e2e
+          path: e2e.txt
+      - uses: docker/login-action@v3
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish tested image
+        id: push
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        run: |
+          docker tag candidate "$TAG"
+          docker push "$TAG"
+          ref=$(docker inspect --format '{{index .RepoDigests 0}}' "$TAG")
+          echo "reference=$ref" >> "$GITHUB_OUTPUT"
+          printf '%s\n\n%s\n' "$TAG" "$ref" >> "$GITHUB_STEP_SUMMARY"
