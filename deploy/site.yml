@@ -1,0 +1,67 @@
+---
+- name: Deploy ShareCheck
+  hosts: app
+  gather_facts: false
+  become: true
+  vars:
+    release: "{{ lookup('env', 'RELEASE') }}"
+    registry_config: /run/sharecheck-registry
+  tasks:
+    - name: Require immutable image reference
+      ansible.builtin.assert:
+        that:
+          - release is match('^ghcr[.]io/jizqwe/sharecheck-ci@sha256:[a-f0-9]{64}$')
+
+    - name: Check whether this exact release is cached
+      ansible.builtin.command:
+        argv: [docker, image, inspect, "{{ release }}"]
+      register: cached
+      failed_when: false
+      changed_when: false
+      no_log: true
+
+    - name: Fetch missing release with temporary credentials
+      when: cached.rc != 0
+      block:
+        - name: Authenticate to GHCR
+          ansible.builtin.command:
+            argv: [docker, --config, "{{ registry_config }}", login, ghcr.io, -u, "{{ lookup('env','GITHUB_ACTOR') }}", --password-stdin]
+            stdin: "{{ lookup('env','REGISTRY_TOKEN') }}"
+          no_log: true
+        - name: Pull by digest
+          ansible.builtin.command:
+            argv: [docker, --config, "{{ registry_config }}", pull, "{{ release }}"]
+          changed_when: true
+      always:
+        - name: Remove temporary login
+          ansible.builtin.file:
+            path: "{{ registry_config }}"
+            state: absent
+
+    - name: Maintain one container with the tested image
+      community.docker.docker_container:
+        name: sharecheck
+        image: "{{ release }}"
+        state: started
+        pull: never
+        restart_policy: unless-stopped
+        published_ports:
+          - "127.0.0.1:8080:8080"
+        cap_drop: [ALL]
+        read_only: true
+        tmpfs:
+          - "/tmp:rw,noexec,nosuid,size=32m"
+
+    - name: Check the API from inside the target server
+      ansible.builtin.uri:
+        url: http://127.0.0.1:8080/split/10000/3
+        return_content: true
+        use_proxy: false
+      register: result
+      retries: 15
+      delay: 2
+      until: result.status == 200 and result.json.shares == [3334, 3333, 3333]
+
+    - name: Record control response
+      ansible.builtin.debug:
+        msg: "HTTP {{ result.status }} {{ result.json }}"

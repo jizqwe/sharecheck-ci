@@ -126,3 +126,57 @@ jobs:
           ref=$(docker inspect --format '{{index .RepoDigests 0}}' "$TAG")
           echo "reference=$ref" >> "$GITHUB_OUTPUT"
           printf '%s\n\n%s\n' "$TAG" "$ref" >> "$GITHUB_STEP_SUMMARY"
+
+  deploy:
+    needs: image
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: read
+    env:
+      DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+      DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+      DEPLOY_PORT: ${{ secrets.DEPLOY_PORT }}
+
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Install controller tools
+        run: |
+          echo "DEPLOY_KEY_FILE=$RUNNER_TEMP/deploy_key" >> "$GITHUB_ENV"
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends ansible
+      - name: Prepare configured SSH target
+        if: env.DEPLOY_HOST != ''
+        env:
+          PRIVATE_KEY: ${{ secrets.DEPLOY_KEY }}
+          HOST_KEYS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+        run: |
+          umask 077
+          mkdir -p ~/.ssh
+          printf '%s\n' "$PRIVATE_KEY" > "$DEPLOY_KEY_FILE"
+          printf '%s\n' "$HOST_KEYS" > ~/.ssh/known_hosts
+      - name: Boot isolated Debian SSH target when no permanent server is set
+        if: env.DEPLOY_HOST == ''
+        run: |
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils cloud-image-utils
+          export DEPLOY_USER="vm$(openssl rand -hex 5)"
+          echo "::add-mask::$DEPLOY_USER"
+          echo "DEPLOY_USER=$DEPLOY_USER" >> "$GITHUB_ENV"
+          echo "DEPLOY_HOST=127.0.0.1" >> "$GITHUB_ENV"
+          echo "DEPLOY_PORT=2222" >> "$GITHUB_ENV"
+          bash deploy/vm.sh
+      - name: Deploy by SSH and prove idempotence
+        env:
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE: ${{ needs.image.outputs.reference }}
+        run: bash deploy/run.sh
+      - name: Stop temporary VM
+        if: always()
+        run: |
+          if test -f "$RUNNER_TEMP/machine.pid"; then
+            sudo kill "$(cat "$RUNNER_TEMP/machine.pid")"
+          fi
